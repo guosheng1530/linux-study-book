@@ -1,0 +1,837 @@
+@[toc]
+
+# 使用k8s方式部署prometheus
+
+## 1.准备configmap文件
+
+```shell
+cat > prom-cm.yaml <<EOF
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: prom-config
+  namespace: kube-system #修改名称空间
+data:
+  prometheus.yml: |
+    global:                          #全局配置
+      scrape_interval: 15s           #抓取数据间隔时间
+      scrape_timeout: 15s            #抓取数据超时时间
+    scrape_configs:                  #抓取配置
+    - job_name: 'prometheus'         #任务名称
+      static_configs:                #静态配置
+      - targets: ['localhost:9090']  #抓取数据节点的IP端口
+EOF
+```
+
+## 2.准备存储资源PV和PVC
+
+```shell
+在想要将PV创建在哪一个nodes上，就要提前在该node上创建基础的物理目录
+mkdir /data/k8s/prometheus
+
+
+cat > prom-pv-pvc.yaml <<EOF
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  name: prom-localhost
+  labels:
+    app: prometheus
+spec:
+  capacity:
+    storage: 10Gi
+  accessModes:
+    - ReadWriteOnce
+  storageClassName: local-storage
+  local:
+    path: /data/k8s/prometheus  #这个物理目录不要忘了创建
+  nodeAffinity:
+    required:
+      nodeSelectorTerms:
+      - matchExpressions:
+        - key: kubernetes.io/hostname
+          operator: In
+          values:
+          - k8s-master#修改node亲和性匹配node
+  persistentVolumeReclaimPolicy: Retain
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: prom-data
+  namespace: kube-system#修改名称空间
+spec:
+  selector:
+    matchLabels:
+      app: prometheus
+  accessModes:
+  - ReadWriteOnce
+  resources:
+    requests:
+      storage: 10Gi
+  storageClassName: local-storage
+EOF
+```
+
+## 3.准备RBAC
+
+```shell
+cat > prom-rbac.yml <<EOF
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: prometheus
+  namespace: kube-system #修改名称空间
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: prometheus
+rules:
+- apiGroups:
+  - ""
+  resources:
+  - nodes
+  - services
+  - endpoints
+  - pods
+  - nodes/proxy
+  verbs:
+  - get
+  - list
+  - watch
+- apiGroups:
+  - "extensions"
+  resources:
+  - ingresses
+  verbs:
+  - get
+  - list
+  - watch
+- apiGroups:
+  - ""
+  resources:
+  - configmaps
+  - nodes/metrics
+  verbs:
+  - get
+- nonResourceURLs:
+  - /metrics
+  verbs:
+  - get
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: prometheus
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: prometheus
+subjects:
+- kind: ServiceAccount
+  name: prometheus
+  namespace: kube-system#修改名称空间
+EOF
+```
+
+## 4.deployment
+
+```shell
+cat > prom-dp.yaml <<EOF
+apiVersion: apps/v1
+kind: Deployment 
+metadata:
+  name: prometheus
+  namespace: kube-system#修改名称空间
+  labels:
+    app: prometheus
+spec:
+  selector:
+    matchLabels:
+      app: prometheus
+  template:
+    metadata:
+      labels:
+        app: prometheus
+    spec:
+      serviceAccountName: prometheus
+      volumes:
+      - name: data
+        persistentVolumeClaim:
+          claimName: prom-data
+      - name: config-volume
+        configMap:
+          name: prom-config
+      initContainers:
+      - name: fix-permissions
+        image: busybox
+        command: [chown, -R, "nobody:nobody", /prometheus]
+        volumeMounts:
+        - name: data
+          mountPath: /prometheus
+      containers:
+      - name: prometheus
+        image: prom/prometheus:v2.24.1
+        args:
+        - "--config.file=/etc/prometheus/prometheus.yml"  # 配置文件路径
+        - "--storage.tsdb.path=/prometheus"               # 数据保存路径
+        - "--storage.tsdb.retention.time=24h"             # 数据保留，默认15天
+        - "--web.enable-admin-api"                        # 控制对admin HTTP API访问
+        - "--web.enable-lifecycle"                        # 支持热更新（可以通过curl 重载）
+       
+        ports:
+        - containerPort: 9090
+        volumeMounts:
+        - name: config-volume
+          mountPath: /etc/prometheus
+        - name: data
+          mountPath: /prometheus
+        resources:
+          requests:
+            cpu: 100m
+            memory: 512Mi
+          limits:
+            cpu: 100m
+            memory: 512Mi
+EOF
+```
+
+## 5.service
+
+```shell
+cat > prom-svc.yaml <<EOF
+apiVersion: v1
+kind: Service
+metadata:
+  name: prometheus
+  namespace: kube-system#修改名称空间
+  labels:
+    app: prometheus
+spec:
+  selector: 
+    app: prometheus
+  ports:
+  - name: web
+    port: 9090
+    targetPort: http
+  type: ClusterIP
+EOF
+```
+
+## 6.ingress（或者用nodeport)
+
+```shell
+cat > prom-ingress.yaml <<EOF
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: prometheus
+  namespace: kube-system #修改名称空间
+  labels:
+    app: prometheus
+spec:
+  rules:
+  - host: prom.drz.com
+    http:
+      paths:
+      - path: /
+        pathType: ImplementationSpecific
+        backend:
+          service:
+            name: prometheus
+            port:
+              number: 9090
+EOF
+```
+
+## 7.nodeport来暴露外部接口提供给客户访问
+
+```
+[root@k8s-master k8s-prometheus]# cat prom-nodeport.yaml 
+apiVersion: v1
+kind: Service
+metadata:
+      name: prometheus-nodeport
+      namespace: kube-system
+spec:
+     selector:
+       app: prometheus
+     ports:
+      - name: http
+        port: 9090
+        protocol: TCP
+        targetPort: 9090
+        nodePort: 30000
+     type: NodePort
+
+```
+
+```
+测试nodeport
+[root@k8s-master k8s-prometheus]# curl 10.0.0.52:30000
+<a href="/graph">Found</a>.
+
+```
+
+
+
+##  监控prometheus自身
+
+```
+  #修改configmap 
+   vim cm.yaml
+   
+   
+   
+   scrape_configs:        
+    - job_name: 'prometheus'
+      scrape_interval: 5s
+      static_configs:
+      - targets: ['localhost:9090']   #这个没什么可说的，添加监控自身，也可以不要
+```
+
+```
+#重载配置
+
+kubectl apply -f cm.yaml
+curl -XPOST http://10.0.16.16:9090/-/reload  #有时候会很慢，可以多跑几下
+```
+
+## 9.监控apiserver端点
+
+```shell
+   # vim cm.yaml添加如下：
+   
+   
+   
+   
+   - job_name: apiserver
+      scrape_interval: 30s
+      scheme: https
+      kubernetes_sd_configs:
+      - role: endpoints
+      tls_config:     
+        ca_file: /var/run/secrets/kubernetes.io/serviceaccount/ca.crt
+        insecure_skip_verify: true
+      bearer_token_file: /var/run/secrets/kubernetes.io/serviceaccount/token
+      relabel_configs:
+      - source_labels: [__meta_kubernetes_namespace,__meta_kubernetes_service_name,__meta_kubernetes_endpoint_port_name]
+        action: keep
+        regex: default;kubernetes;https
+        
+        
+        
+        
+        
+        ## 配置说明：
+        
+       
+   - job_name: apiserver
+      scrape_interval: 30s
+      scheme: https         #因为在集群内部，这里就不用写请求指标的证书了
+      kubernetes_sd_configs:
+      - role: endpoints
+      tls_config:          #K8是有自动注入的证书的，直接复制下面的使用即可，不要纠结，通用~
+        ca_file: /var/run/secrets/kubernetes.io/serviceaccount/ca.crt
+        insecure_skip_verify: true
+      bearer_token_file: /var/run/secrets/kubernetes.io/serviceaccount/token
+      relabel_configs:
+      - source_labels: [__meta_kubernetes_namespace,__meta_kubernetes_service_name,__meta_kubernetes_endpoint_port_name]
+        action: keep
+        regex: default;kubernetes;https
+        
+        
+        
+        
+        ## 重载配置
+        [root@k8s-master k8s-prometheus]# kubectl get svc -n kube-system
+NAME                  TYPE        CLUSTER-IP      EXTERNAL-IP   PORT(S)                  AGE
+kube-dns              ClusterIP   10.254.0.10     <none>        53/UDP,53/TCP,9153/TCP   2d17h
+metrics-server        ClusterIP   10.254.80.207   <none>        443/TCP                  19h
+prometheus            ClusterIP   10.254.90.198   <none>        9090/TCP                 16h
+prometheus-nodeport   NodePort    10.254.48.184   <none>        9090:30000/TCP           14h
+
+        
+        kubectl apply -f cm.yaml
+        curl -XPOST http://10.0.16.16:9090/-/reload  
+ 
+        #如果实在刷不出来，就把prometheus的pod干掉，效果一样
+        
+```
+
+![image-20220526093431176](C:\Users\guosheng\AppData\Roaming\Typora\typora-user-images\image-20220526093431176.png)
+
+## 10.监听kubelet组件（使用kubelet 10250端口）
+
+```shell
+kubelet 安全端口10250 可以用于暴露metrics数据
+
+
+## 现在我们不用10250端口，改用内部接口/api/v1/nodes/主机名/proxy/metrics
+
+
+
+
+vim prom-cm.yaml
+
+    - job_name: kubernetes-nodes-kubelet-containers
+      kubernetes_sd_configs:
+      - role: node    #上面我们得知kubelet的指标是在api/v1/nodes下的，所以用node角色
+      scheme: https
+      tls_config:
+        ca_file: /var/run/secrets/kubernetes.io/serviceaccount/ca.crt
+        insecure_skip_verify: true
+      bearer_token_file: /var/run/secrets/kubernetes.io/serviceaccount/token
+      
+      
+## 重新加载配置
+[root@k8s-master k8s-prometheus]# kubectl get svc -n kube-system
+NAME                  TYPE        CLUSTER-IP      EXTERNAL-IP   PORT(S)                  AGE
+kube-dns              ClusterIP   10.254.0.10     <none>        53/UDP,53/TCP,9153/TCP   2d17h
+metrics-server        ClusterIP   10.254.80.207   <none>        443/TCP                  19h
+prometheus            ClusterIP   10.254.90.198   <none>        9090/TCP                 16h
+prometheus-nodeport   NodePort    10.254.48.184   <none>        9090:30000/TCP           14h
+
+kubectl apply -f prom-cm.yaml
+curl -XPOST http://10.0.16.16:9090/-/reload 
+
+```
+
+![image-20220526095729870](C:\Users\guosheng\AppData\Roaming\Typora\typora-user-images\image-20220526095729870.png)
+
+
+
+
+
+```
+## prometheus抓取https://10.0.0.51:10250/metrics的数据
+
+但是点开后会发现unauthorized无授权操作，具体数据还是提取不到
+
+## 思考
+奇奇怪怪，为什么宿主机上这样可以用，K8里面就没权限了呢？
+
+有没有可能是因为prometheus是从容器集群内部去访问集群外部的kubelet接口
+然而，外边kubelet不认K8注入的证书呢  如果我们再去外部拿证书又很麻烦ψ(｀∇´)ψ
+
+
+## 解决方法
+偶然间看到 kubelet的指标是可以通过apiserver的接口去获取的。如下:
+/api/v1/nodes/主机名/proxy/metrics
+```
+
+## 11.监控kubelet组件（使用apiserver接口)
+
+```
+#那么我们就要想办法去将抓取指标的操作指定到master的这个接口上
+#解决思路
+ 
+1、首先我们先通过修改"__address__"内置标签默认的值10.0.16.16:10250 ,指定到我们的master地址
+2、想办法找到 node的主机名是什么，正好我们上面kubernetes_sd_configs中有这么一条
+         __meta_kubernetes_node_name  可以获取节点的主机名
+3、将prometheus默认抓取的路径/metrics 修改为/api/v1/nodes/主机名/proxy/metrics 的接口路径
+```
+
+```
+    
+    ## 添加重写配置
+    
+    relabel_configs:    #重写标签部分
+      - target_label: __address__                   
+        replacement: kubernetes.default.svc:443  #也可以直接指master地址+端口
+ 
+      - source_labels: [__meta_kubernetes_node_name]  
+        regex: (.+)                    #将匹配到的主机名通过${1} 调用
+        target_label: __metrics_path__                 #替换获取metrics的路径
+        replacement: /api/v1/nodes/${1}/proxy/metrics  #准备替换的metrics路径
+        
+        
+        
+        
+        
+        
+        ## 修正版 指向master地址 + 端口
+        relabel_configs:    #重写标签部分
+      - target_label: __address__                   
+        replacement: 10.0.0.51:6443  #也可以直接指master地址+端口
+ 
+      - source_labels: [__meta_kubernetes_node_name]  
+        regex: (.+)                    #将匹配到的主机名通过${1} 调用
+        target_label: __metrics_path__                 #替换获取metrics的路径
+        replacement: /api/v1/nodes/${1}/proxy/metrics  #准备替换的metrics路径
+        
+        
+```
+
+```
+## 重载配置
+
+kubectl apply -f cm.yaml
+curl -XPOST http://10.0.16.16:9090/-/reload  
+```
+
+
+
+
+
+```
+图中可以看到，我们通过集群内部接口api获取到了主机的kubelet指标
+当然我们也可以在指定kubernetes.default.svc:443时修改为master地址也是可行的
+```
+
+
+
+
+
+## 12. 简体cadvisor组件
+
+```
+cadvisor已经被集成在kebelet组件中了，采集和和kubelet类似，接口为
+
+/api/v1/nodes/主机名/proxy/metrics/cadvisor
+```
+
+```shell
+    - job_name: 'kubernetes-cadvisor'
+      kubernetes_sd_configs:
+      - role: node
+      scheme: https
+      tls_config:
+        ca_file: /var/run/secrets/kubernetes.io/serviceaccount/ca.crt
+      bearer_token_file: /var/run/secrets/kubernetes.io/serviceaccount/token
+      relabel_configs:
+      - action: labelmap
+        regex: __meta_kubernetes_node_label_(.+)   #把该node所有标签都列出来
+      - target_label: __address__
+        replacement: kubernetes.default.svc:443   #最好改成master地址+端口的形式，10.0.0.51:6443
+      - source_labels: [__meta_kubernetes_node_name]
+        regex: (.+)
+        target_label: __metrics_path__
+        replacement: /api/v1/nodes/${1}/proxy/metrics/cadvisor  #区别在于接口不同
+```
+
+
+
+
+
+## 13.node_exporter监控
+
+```shell
+cat > node-exporter.yaml  << EOF
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: node-exporter
+  namespace: kube-system
+  labels:
+    k8s-app: node-exporter
+spec:
+  selector:
+    matchLabels:
+      k8s-app: node-exporter
+  template:
+    metadata:
+      labels:
+        k8s-app: node-exporter
+    spec:
+      containers:
+      - image: prom/node-exporter:v1.0.1
+        name: node-exporter
+        ports:
+        - containerPort: 9100
+          protocol: TCP
+          name: http
+          hostPort: 9100
+        volumeMounts:
+        - mountPath: /root-disk
+          name: root-disk
+          readOnly: true
+        - mountPath: /docker-disk
+          name: docker-disk
+          readOnly: true
+      volumes:
+      - name: root-disk
+        hostPath:
+          path: /
+          type: ""
+      - name: docker-disk
+        hostPath:
+          path: /var/lib/docker 
+          type: ""
+---
+apiVersion: v1
+kind: Service
+metadata:
+  labels:
+    k8s-app: node-exporter
+  name: node-exporter
+  namespace: kube-system
+spec:
+  ports:
+  - name: http
+    port: 9100
+    protocol: TCP
+  selector:
+    k8s-app: node-exporter
+EOF
+```
+
+部署node-exporter
+
+```
+kubectl apply -f prom-node-exporter.yaml
+```
+
+添加node-exporter监控
+
+```
+    - job_name: 'kubernetes-nodes'
+      scrape_interval: 30s
+      scrape_timeout: 10s
+      kubernetes_sd_configs:
+      - role: node
+      scheme: http
+      tls_config:
+        ca_file: /var/run/secrets/kubernetes.io/serviceaccount/ca.crt
+      bearer_token_file: /var/run/secrets/kubernetes.io/serviceaccount/token
+      relabel_configs:
+      - source_labels: [__address__]
+        regex: '(.*):10250'    #这里匹配每个节点的ip
+        replacement: '${1}:9100'  #然后将ip拿过来，加上9100端口(node-exporter暴露到主机上了)
+        target_label: __address__     #替换掉拿数据的地址，就直接指定到node-exporter上了
+        action: replace
+```
+
+重新加载配置
+
+```shell
+kubectl  apply -f prom-cm.yaml
+curl -XPOST http://10.0.0.52:30000/-/reload
+```
+
+
+
+## 14.configmap 完整配置
+
+```shell
+[root@k8s-master k8s-prometheus]# cat prom-cm.yaml 
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: prom-config
+  namespace: kube-system #修改名称空间
+data:
+  prometheus.yml: |
+    global:                          #全局配置
+      scrape_interval: 15s           #抓取数据间隔时间
+      scrape_timeout: 15s            #抓取数据超时时间
+    scrape_configs:                  #抓取配置
+    - job_name: 'prometheus'         #任务名称
+      static_configs:                #静态配置
+      - targets: ['localhost:9090']  #抓取数据节点的IP端口
+    
+
+    - job_name: apiserver
+      scrape_interval: 30s
+      scheme: https         #因为在集群内部，这里就不用写请求指标的证书了
+      kubernetes_sd_configs:
+      - role: endpoints
+      tls_config:          #K8是有自动注入的证书的，直接复制下面的使用即可，不要纠结，通用~
+        ca_file: /var/run/secrets/kubernetes.io/serviceaccount/ca.crt
+        insecure_skip_verify: true
+      bearer_token_file: /var/run/secrets/kubernetes.io/serviceaccount/token
+      relabel_configs:
+      - source_labels: [__meta_kubernetes_namespace,__meta_kubernetes_service_name,__meta_kubernetes_endpoint_port_name]
+        action: keep
+        regex: default;kubernetes;https
+
+
+    - job_name: kubernetes-nodes-kubelet-containers
+      kubernetes_sd_configs:
+      - role: node    #上面我们得知kubelet的指标是在api/v1/nodes下的，所以用node角色
+      scheme: https
+      tls_config:
+        ca_file: /var/run/secrets/kubernetes.io/serviceaccount/ca.crt
+        insecure_skip_verify: true
+      bearer_token_file: /var/run/secrets/kubernetes.io/serviceaccount/token
+
+
+      relabel_configs:    #重写标签部分
+      - target_label: __address__                   
+        replacement: 10.0.0.51:6443  #也可以直接指master地址+端口
+ 
+      - source_labels: [__meta_kubernetes_node_name]  
+        regex: (.+)                    #将匹配到的主机名通过${1} 调用
+        target_label: __metrics_path__                 #替换获取metrics的路径
+        replacement: /api/v1/nodes/${1}/proxy/metrics  #准备替换的metrics路径
+
+
+
+    - job_name: 'kubernetes-cadvisor'
+      kubernetes_sd_configs:
+      - role: node
+      scheme: https
+      tls_config:
+        ca_file: /var/run/secrets/kubernetes.io/serviceaccount/ca.crt
+      bearer_token_file: /var/run/secrets/kubernetes.io/serviceaccount/token
+      relabel_configs:
+      - action: labelmap
+        regex: __meta_kubernetes_node_label_(.+)   #把该node所有标签都列出来
+      - target_label: __address__
+        replacement: 10.0.0.51:6443
+      - source_labels: [__meta_kubernetes_node_name]
+        regex: (.+)
+        target_label: __metrics_path__
+        replacement: /api/v1/nodes/${1}/proxy/metrics/cadvisor  #区别在于接口不同
+
+
+    - job_name: 'kubernetes-nodes'
+      scrape_interval: 30s
+      scrape_timeout: 10s
+      kubernetes_sd_configs:
+      - role: node
+      scheme: http
+      tls_config:
+        ca_file: /var/run/secrets/kubernetes.io/serviceaccount/ca.crt
+      bearer_token_file: /var/run/secrets/kubernetes.io/serviceaccount/token
+      relabel_configs:
+      - source_labels: [__address__]
+        regex: '(.*):10250'    #这里匹配每个节点的ip
+        replacement: '${1}:9100'  #然后将ip拿过来，加上9100端口(node-exporter暴露到主机上了)
+        target_label: __address__     #替换掉拿数据的地址，就直接指定到node-exporter上了
+        action: replace
+[root@k8s-master k8s-prometheus]# 
+
+```
+
+
+
+
+
+## 15. 添加nginx-vts-exporter监控nginx服务
+
+```shell
+
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: nginx-vts-exporter
+  namespace: kube-system
+  labels:
+    k8s-app: nginx-vts-exporter
+spec:
+  selector:
+    matchLabels:
+      k8s-app: nginx-vts-exporter
+  template:
+    metadata:
+      labels:
+        k8s-app: nginx-vts-exporter
+    spec:
+      containers:
+      - image: sophos/nginx-vts-exporter
+        name: nginx-vts-exporter
+        command: ["/bin/sh", "-c", "--"]
+        args: ["nginx-vts-exporter -nginx.scrape_uri=http://10.0.0.51:32600/status/format/json"]
+        ports:
+        - containerPort: 9913
+          protocol: TCP
+          name: http
+          hostPort: 9913 # 此处pod端口设置会影响configmap中的抓取端口配置
+        volumeMounts:
+        - mountPath: /root-disk
+          name: root-disk
+          readOnly: true
+        - mountPath: /docker-disk
+          name: docker-disk
+          readOnly: true
+      volumes:
+      - name: root-disk
+        hostPath:
+          path: /
+          type: ""
+      - name: docker-disk
+        hostPath:
+          path: /var/lib/docker
+          type: ""
+---
+apiVersion: v1
+kind: Service
+metadata:
+  labels:
+    k8s-app: nginx-vts-exporter
+  name: nginx-vts-exporter
+  namespace: kube-system
+spec:
+  ports:
+  - name: http
+    port: 9913
+    protocol: TCP
+  selector:
+    k8s-app: nginx-vts-exporter
+
+
+---
+apiVersion: v1
+kind: Service
+metadata:
+    name: nginx-vts-exporter-nodeport
+    namespace: kube-system
+    labels:
+        k8s-app: nginx-vts-exporter
+spec:
+    type: NodePort
+    selector:
+        k8s-app: nginx-vts-exporter
+    ports:
+    - protocol: TCP
+      port: 9913
+      targetPort: 9913
+      nodePort: 32500
+
+
+
+```
+
+```shell
+## 一般配置 模板
+- job_name: 'nginx_exporter'
+       scrape_interval: 30s
+      scrape_timeout: 10s
+      kubernetes_sd_configs:
+      - role: node
+      scheme: http
+      tls_config:
+        ca_file: /var/run/secrets/kubernetes.io/serviceaccount/ca.crt
+      bearer_token_file: /var/run/secrets/kubernetes.io/serviceaccount/token
+      relabel_configs:
+      - source_labels: [__address__]
+        regex: '(.*):10250'    #这里匹配每个节点的ip
+        replacement: '${1}:9913'  #然后将ip拿过来，加上9913端口(nginx-vts-exporter暴露到主机上了)
+        target_label: __address__     #替换掉拿数据的地址，就直接指定到nginx-vts-exporter上了
+        action: replace
+
+```
+
+```shell
+## 我目前使用的配置
+- job_name: 'kubernetes-nginx-vts-exporter'
+      scrape_interval: 30s
+      scrape_timeout: 10s
+      kubernetes_sd_configs:
+      - role: node
+      scheme: http
+      tls_config:
+        ca_file: /var/run/secrets/kubernetes.io/serviceaccount/ca.crt
+      bearer_token_file: /var/run/secrets/kubernetes.io/serviceaccount/token
+      relabel_configs:
+      - source_labels: [__address__]
+        # regex: '(.*):10250'    #这里匹配每个节点的ip
+        replacement: '10.0.0.51:32500'  #然后将ip拿过来，加上你自己指定nodeport服务的端口(nginx-vts-exporter暴露到主机上了)
+       # replacement: '10.0.0.51:9913'   #也可以换成9913端口，这是nginx-vts-exporter的默认端口，但要在pod配置里面配置pod的hostport：9913
+        target_label: __address__     #替换掉拿数据的地址，就直接指定到node-exporter上了
+        action: replace
+
+```
+
